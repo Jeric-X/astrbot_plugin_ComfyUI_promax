@@ -315,5 +315,21 @@
         "default": false,
         "hint": "控制是否返回ComfyUI原始格式图片。true=返回原始格式（PNG等，文件较大但质量高，不会被转换为webp压缩），false=返回预览格式（WEBP压缩，文件较小但有质量损失），默认false以保持原有行为",
         "obvious_hint": true
+    },
+    "notify_ai_on_failure": {
+        "description": "失败后通知AI",
+        "type": "string",
+        "default": "ai_only",
+        "options": ["off", "always", "ai_only"],
+        "hint": "任务失败后唤醒AI的策略。off=不通知；always=总是通知；ai_only=仅通知由AI发起的任务",
+        "obvious_hint": true
+    },
+    "notify_ai_on_success": {
+        "description": "成功后通知AI",
+        "type": "string",
+        "default": "ai_only",
+        "options": ["off", "always", "ai_only"],
+        "hint": "任务成功后唤醒AI的策略。off=不通知；always=总是通知；ai_only=仅通知由AI发起的任务",
+        "obvious_hint": true
     }
 }

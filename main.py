@@ -29,7 +29,7 @@ from urllib.parse import quote, unquote, urlparse
 
 from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, filter
-from astrbot.api.event.filter import CustomFilter
+from astrbot.api.event.filter import CustomFilter, on_decorating_result
 from astrbot.api.message_components import Image, Node, Nodes, Plain, Record, Reply, Video
 from astrbot.api.star import Context, Star, StarTools, register
 from astrbot.api import llm_tool
@@ -41,6 +41,9 @@ from aiohttp import web
 # 使用包内导入：AstrBot 重载时会清理 data.plugins.<插件名> 下的所有模块缓存。
 from .workflow_engine import WorkflowEngine, WorkflowResult
 from .gui_server import GuiServer
+
+# AI 静默回复标记：AI 返回此标记时表示不向用户发任何消息，但保留写入对话历史以便后续上下文可见。
+COMFYUI_SILENT_MARKER = "[COMFYUI_SILENT]"
 
 # 模块级 WorkflowFilter — 直接引用引擎的 workflow_prefixes
 _workflow_engine_ref: Optional[WorkflowEngine] = None
@@ -141,6 +144,8 @@ class ModComfyUI(Star):
         self.fake_forward_qq = config.get("fake_forward_qq", "")
         self.enable_audio_to_voice = config.get("enable_audio_to_voice", True)
         self.daily_download_limit = config.get("daily_download_limit", 1)
+        self.notify_ai_on_success = config.get("notify_ai_on_success", "ai_only")
+        self.notify_ai_on_failure = config.get("notify_ai_on_failure", "ai_only")
 
         # 3. 帮助服务器
         self.help_server_thread: Optional[threading.Thread] = None
@@ -244,9 +249,9 @@ class ModComfyUI(Star):
                 if not result.success:
                     formatted = self._format_comfyui_error(result.error or '未知错误')
                     meta = result.metadata or {}
-                    if meta.get("is_ai_initiated"):
+                    if self._should_notify_ai(meta, self.notify_ai_on_failure):
                         task_id = meta.get("task_id") or "未知"
-                        if self._wake_main_agent_for_ai_task_failure(event, task_id, formatted):
+                        if await self._wake_main_agent_for_ai_task_failure(event, task_id, formatted):
                             return
                     await self._send_with_auto_recall(
                         event, event.plain_result(f"\n❌ 生成失败：{formatted}")
@@ -271,6 +276,10 @@ class ModComfyUI(Star):
                                     chain = [Image.fromFileSystem(img_path)]
                                     await event.send(event.chain_result(chain))
                                     self._schedule_cleanup(img_path)
+                                    rmeta = result.metadata or {}
+                                    if self._should_notify_ai(rmeta, self.notify_ai_on_success):
+                                        await self._wake_main_agent_for_ai_task_success(
+                                            event, rmeta.get("task_id") or "未知", result)
                                     return
                         await event.send(event.plain_result("图片下载失败"))
                     return
@@ -366,6 +375,12 @@ class ModComfyUI(Star):
                 # 发送（优先伪造转发）
                 await self.send_fake_forward_message(event, merged_chain, len(result.images))
 
+                # 成功后通知 AI
+                rmeta = result.metadata or {}
+                if self._should_notify_ai(rmeta, self.notify_ai_on_success):
+                    await self._wake_main_agent_for_ai_task_success(
+                        event, rmeta.get("task_id") or "未知", result)
+
             except Exception as e:
                 logger.error(f"发送结果失败: {e}")
                 try:
@@ -450,7 +465,45 @@ class ModComfyUI(Star):
         normalized = re.sub(r"[^A-Za-z0-9._-]+", "_", str(umo).strip()) or "unknown"
         return (Path(get_astrbot_workspaces_path()) / normalized).resolve(strict=False)
 
-    def _wake_main_agent_for_ai_task_failure(self, event: AstrMessageEvent,
+    async def _persist_result_to_history(self, event: AstrMessageEvent,
+                                         role: str, content: str) -> bool:
+        """将一条消息直接追加到当前会话的 conversation history 中。
+
+        独立于框架的 _save_to_history，确保结果信息无论 LLM 是否返回空内容都能被后续对话加载。
+        """
+        try:
+            conv_mgr = self.context.conversation_manager
+            umo = getattr(event, "unified_msg_origin", None)
+            if not umo:
+                return False
+            cid = await conv_mgr.get_curr_conversation_id(str(umo))
+            if not cid:
+                cid = await conv_mgr.new_conversation(str(umo), event.get_platform_id())
+            conversation = await conv_mgr.get_conversation(str(umo), cid)
+            if not conversation:
+                return False
+            history = json.loads(conversation.history or "[]")
+            history.append({"role": role, "content": content})
+            await conv_mgr.update_conversation(
+                unified_msg_origin=str(umo),
+                conversation_id=cid,
+                history=history,
+            )
+            return True
+        except Exception as e:
+            logger.error(f"写入 conversation history 失败: {e}")
+            return False
+
+    def _should_notify_ai(self, meta: dict, policy: str) -> bool:
+        """根据通知策略判断是否需要唤醒 AI。"""
+        if policy == "off":
+            return False
+        if policy == "always":
+            return True
+        # ai_only：仅当任务由 AI 发起时通知
+        return bool(meta.get("is_ai_initiated"))
+
+    async def _wake_main_agent_for_ai_task_failure(self, event: AstrMessageEvent,
                                              task_id: str, error: str) -> bool:
         """将 AI 发起的后台任务失败交回主 Agent 处理。"""
         umo = getattr(event, "unified_msg_origin", None)
@@ -459,10 +512,16 @@ class ModComfyUI(Star):
             return False
         try:
             session = MessageSession.from_str(str(umo))
-            message = (
-                "ComfyUI 任务执行失败，请结合当前会话上下文向用户说明并决定下一步。\n"
-                f"任务ID：{task_id or '未知'}\n"
+
+            error_content = (
+                f"[ComfyUI 任务结果] 任务ID：{task_id or '未知'}\n"
+                f"状态：失败\n"
                 f"错误信息：{error or '未知错误'}"
+            )
+            message = (
+                f"{error_content}\n"
+                "错误信息用户尚不知晓，请通知用户任务失败并简要说明原因，除非用户此前明确说明过失败无需通知。\n"
+                "仅在用户明确要求失败时不通知的情况下，才回复 [COMFYUI_SILENT] 且不要附加其他任何内容。"
             )
             cron_event = CronMessageEvent(
                 context=self.context,
@@ -473,12 +532,66 @@ class ModComfyUI(Star):
                     "trigger_source": "comfyui_ai_task_failure",
                     "task_id": task_id,
                     "error": error,
+                    "result_content": error_content,
                 },
             )
             self.context.get_event_queue().put_nowait(cron_event)
             return True
         except Exception as e:
             logger.error(f"唤醒主 Agent 处理AI任务失败时出错: {e}")
+            return False
+
+    async def _wake_main_agent_for_ai_task_success(self, event: AstrMessageEvent,
+                                             task_id: str, result: WorkflowResult) -> bool:
+        """任务成功完成后唤醒主 Agent，让其根据上下文决定是否继续操作。"""
+        umo = getattr(event, "unified_msg_origin", None)
+        if not umo:
+            logger.warning("AI任务成功但缺少 unified_msg_origin，无法唤醒主 Agent")
+            return False
+        try:
+            session = MessageSession.from_str(str(umo))
+            # 构建结果文件数组
+            files_info = []
+            for img in result.images:
+                files_info.append({"type": "image", "filename": img.get("filename", ""), "url": img.get("url", "")})
+            for v in result.videos:
+                files_info.append({"type": "video", "filename": v.get("filename", ""), "url": v.get("url", "")})
+            for a in result.audios:
+                files_info.append({"type": "audio", "filename": a.get("filename", ""), "url": a.get("url", "")})
+            for m in result.models_3d:
+                files_info.append({"type": "3d_model", "filename": m.get("filename", ""), "url": m.get("url", "")})
+            for f in result.files:
+                files_info.append({"type": "file", "filename": f.get("filename", ""), "url": f.get("url", "")})
+
+            import json as _json
+            files_json = _json.dumps(files_info, ensure_ascii=False) if files_info else "[]"
+
+            result_content = (
+                f"[ComfyUI 任务结果] 任务ID：{task_id or '未知'}\n"
+                f"状态：成功，结果已发送给用户\n"
+                f"结果文件：{files_json}"
+            )
+            message = (
+                f"{result_content}\n"
+                "如果用户此前要求根据结果执行操作，请继续执行；如果没有要求，请仅回复 [COMFYUI_SILENT]，不要附加其他任何内容。\n"
+                "不要发送仅用于通知的回复，系统已经通知用户。"
+            )
+            cron_event = CronMessageEvent(
+                context=self.context,
+                session=session,
+                message=message,
+                message_type=session.message_type,
+                extras={
+                    "trigger_source": "comfyui_ai_task_success",
+                    "task_id": task_id,
+                    "files": files_info,
+                    "result_content": result_content,
+                },
+            )
+            self.context.get_event_queue().put_nowait(cron_event)
+            return True
+        except Exception as e:
+            logger.error(f"唤醒主 Agent 处理AI任务成功时出错: {e}")
             return False
 
     def _resolve_image_local_path(self, event: AstrMessageEvent, image_path: str) -> str:
@@ -2422,3 +2535,49 @@ background:linear-gradient(135deg,#667eea,#764ba2);min-height:100vh}}
             except Exception:
                 pass
         return f"用户{qq_number}"
+
+    @on_decorating_result(priority=1000)
+    async def _comfyui_silent_filter(self, event: AstrMessageEvent):
+        """拦截 AI 返回的 [COMFYUI_SILENT] 标记，清空结果链条使其不发送给用户。
+
+        仅处理本插件唤醒的事件（trigger_source 为 comfyui_ai_task*），
+        普通对话即使碰巧输出该标记也不受影响。
+        静默时框架可能未保存历史（early return 或并发覆盖），故在此手动写入，
+        确保后续对话能加载到任务结果。非静默时由框架 _save_to_history 正常保存。
+        """
+        # 只处理本插件发起的唤醒事件
+        if not event.get_extra("trigger_source", "").startswith("comfyui_ai_task"):
+            return
+        result = event.get_result()
+        if result is None or not result.chain:
+            return
+        has_marker = False
+        for comp in result.chain:
+            if isinstance(comp, Plain):
+                # 若 Plain 文本去掉空白后恰好等于标记，或者整个 Plain 就是标记，判定为静默。
+                stripped = (comp.text or "").strip()
+                if stripped == COMFYUI_SILENT_MARKER:
+                    has_marker = True
+                    break
+                if stripped.startswith(COMFYUI_SILENT_MARKER):
+                    # 有时 LLM 会附带换行或其他符号，谨慎处理：仅当标记为首段时清空。
+                    rest = stripped[len(COMFYUI_SILENT_MARKER):].strip()
+                    if not rest:
+                        has_marker = True
+                        break
+        if not has_marker:
+            return
+
+        # 静默：清空回复链，用户侧不发送
+        result.chain.clear()
+        logger.debug(f"[ComfyUI] 检测到 {COMFYUI_SILENT_MARKER}，已清空回复链，用户侧将不发送消息。")
+
+        # 手动写入历史：把任务结果作为 user 消息存入 conversation history
+        result_content = event.get_extra("result_content", "")
+        if not result_content:
+            return
+        try:
+            await self._persist_result_to_history(event, "user", result_content)
+            logger.debug("[ComfyUI] 静默回复，已手动将任务结果写入会话历史。")
+        except Exception as e:
+            logger.error(f"[ComfyUI] 静默时手动写入历史失败: {e}")

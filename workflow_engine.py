@@ -1168,6 +1168,7 @@ class WorkflowEngine:
         
         result = WorkflowResult()
         result.metadata = {
+            "task_id": task_data.get("task_id"),
             "prompt": prompt,
             "seed": current_seed,
             "width": current_width,
@@ -1176,7 +1177,8 @@ class WorkflowEngine:
             "server_name": server.name,
             "prompt_id": prompt_id,
             "is_img2img": image_filename is not None,
-            "denoise": denoise if image_filename else None
+            "denoise": denoise if image_filename else None,
+            "is_ai_initiated": task_data.get("is_ai_initiated", False)
         }
         
         for info in image_info_list:
@@ -1255,7 +1257,8 @@ class WorkflowEngine:
             "workflow_name": workflow_name,
             "workflow_title": config.get("name", workflow_name),
             "server_name": server.name,
-            "prompt_id": prompt_id
+            "prompt_id": prompt_id,
+            "is_ai_initiated": task_data.get("is_ai_initiated", False)
         }
         
         for node_id in output_nodes:
